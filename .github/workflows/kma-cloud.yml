@@ -2,7 +2,7 @@ name: kma-cloud
 
 on:
   schedule:
-    - cron: "7,37 * * * *"   # 매시 07분, 37분 (GitHub 사정으로 5~15분 늦을 수 있음)
+    - cron: "3,33 * * * *"   # 매시 07분, 37분 (GitHub 사정으로 5~15분 늦을 수 있음)
   workflow_dispatch:          # 손으로 한 번 돌려보기
 
 permissions:
