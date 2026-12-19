@@ -2,7 +2,7 @@ name: kma-cloud
 
 on:
   schedule:
-    - cron: "13,43 * * * *"   # 매시 07분, 37분 (GitHub 사정으로 5~15분 늦을 수 있음)
+    - cron: "13,43 * * * *"   # 매시 13분, 43분 (GitHub 사정으로 늦거나 건너뛸 수 있음 — 12-19 오전 4번 중 1번만 돎)
   workflow_dispatch:          # 손으로 한 번 돌려보기
 
 permissions:
@@ -24,6 +24,13 @@ jobs:
           KMA_KEY: ${{ secrets.KMA_KEY }}
         run: python3 fetch_cloud.py out
 
+      # AWS 운고 · 운량(1분) + 지점정보 (12-19 더함, 설계서 2절 203) — 실패해도 구름 탐지는 그대로 올린다
+      - name: 기상청 AWS 운고 운량 받기
+        continue-on-error: true
+        env:
+          KMA_KEY: ${{ secrets.KMA_KEY }}
+        run: python3 fetch_aws.py out
+
       # 자료 전용 줄기(data)를 매번 한 번의 기록으로 덮어쓴다 → 저장소가 커지지 않음.
       # 받기에 실패하면 여기까지 오지 않으므로 이전 자료가 그대로 남는다.
       - name: data 줄기에 덮어쓰기
@@ -35,5 +42,6 @@ jobs:
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add cld.bin.gz meta.json
+          for f in aws_cloud.json aws_sample.txt; do if [ -f "$f" ]; then git add "$f"; fi; done
           git commit -q -m "cloud $(python3 -c 'import json;print(json.load(open("meta.json"))["obs_kst"])')"
           git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" data
