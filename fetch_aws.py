@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""기상청 AWS 운고 · 운량(1분)과 AWS 지점정보를 받아 작은 JSON 하나로 만든다 (12-19 더함 — 앱 판 v168 묶음, 설계서 2절 203).
+"""기상청 AWS 운고 · 운량(1분)을 받아 작은 JSON 하나로 만든다 (12-19 더함 — 앱 판 v168 묶음, 설계서 2절 203).
 
 구름 탐지(fetch_cloud.py)와 같은 예약 실행에서 그 다음에 돈다. 이것이 실패해도 구름 탐지는 그대로 올라간다(작업에서 continue-on-error).
 
 출력 (out 폴더):
   aws_cloud.json : 받은 시간 구간 · 칸 이름 · 관측소마다 가장 최근 한 줄
-                   {stn, lat, lon, tm, ch_low(m), ca_tot(8분위), v{칸 이름: 값}} — 값이 없으면(−9 · −99 · −999 · 음수) null
-  aws_sample.txt : 두 응답의 앞부분(칸 이름 줄 + 몇 줄) — 칸 뜻을 확인하려고. 응답에는 인증키가 없지만, 혹시 섞이면 *** 로 지운다
+                   {stn, lat, lon, tm, ch_low · ch_mid · ch_top(하층 · 중층 · 상층 운고 m — 7620이면 그 층 구름 없음), ca_tot(전운량), v{칸 이름: 값}}
+                   결측(−9 · −99 · −999 · 음수)은 null
+  aws_sample.txt : 응답의 앞부분(칸 설명 + 몇 줄) — 응답에는 인증키가 없지만, 혹시 섞이면 *** 로 지운다
 
-API (기상청 API허브, 12-19 사용자 화면 확인):
-  운고 운량 : typ01/cgi-bin/url/nph-aws2_min_cloud  tm1 · tm2(KST 년월일시분) · stn(0 = 전체) · disp(0 CSV) · help(1 = 칸 설명)
-              전체 지점이면 기간 10분까지. 표출 요소 CH_LOW 하층 운고(m) · CA_TOT 전운량(okta)
-  지점정보  : typ01/url/stn_inf.php  inf=AWS · tm · help=1 · disp(0 등간격). 출력 STN_ID · …(경도 · 위도 칸 이름은 응답에서 찾음)
-응답 모양(칸 차례 · 나누는 글자)은 아직 실제로 보지 못해 칸 이름 줄을 찾아 맞춘다. 처음 몇 번 돌린 뒤 aws_sample.txt로 확인할 것.
+API (기상청 API허브): typ01/cgi-bin/url/nph-aws2_min_cloud  tm1 · tm2(KST 년월일시분) · stn(0 = 전체) · disp(0 CSV) · help(1 = 칸 설명)
+  전체 지점이면 기간 10분까지. 12-19 첫 실행 응답(97지점, 977줄):
+    # CH_LOW : 하층 운고(m) : 7620m 이면 구름없음 / # CH_MID : 중층 운고(m) / # CH_TOP : 상층 운고(m) / # CA_TOT : 전운량(%)
+    # YYMMDDHHMI, STN, LON, LAT, CH_LOW, CH_MID, CH_TOP, CA_TOT      ← 칸 이름 줄
+    202612191406, 90, 128.56472778, 38.25085068, 4700, 6282, 7620, 6.0
+  전운량은 설명에 %라고 하지만 값은 0~8(API허브 미리보기는 okta) — 8분위로 본다.
+  지점 위도 · 경도가 응답에 있어 지점정보 API는 쓰지 않는다(첫 실행 때 활용신청이 없어 HTTP 403이었음).
 
 인증키는 환경변수 KMA_KEY 에서만 읽고, 주소나 키를 절대 출력하지 않는다.
-시험용: --from-file 운고응답.txt 지점응답.txt [출력폴더] (인터넷 없이 변환만)
+시험용: --from-file 운고응답.txt [출력폴더] (인터넷 없이 변환만)
 """
 import datetime as dt
 import json
@@ -27,7 +30,7 @@ import urllib.request
 
 BASE = "https://apihub.kma.go.kr/api/"
 CLOUD_API = BASE + "typ01/cgi-bin/url/nph-aws2_min_cloud?tm1={t1}&tm2={t2}&stn=0&disp=0&help=1&authKey={k}"
-STN_API = BASE + "typ01/url/stn_inf.php?inf=AWS&stn=&tm={t}&help=1&authKey={k}"
+NO_CLOUD_M = 7620   # 운고계 끝(25,000 ft) — 이 값이면 그 층에 구름 없음
 KST = dt.timezone(dt.timedelta(hours=9))
 LAG_MIN = 2         # 1분 자료가 들어오는 여유
 SPAN_MIN = 9        # tm1 = tm2 − 9분 → 10분 구간(전체 지점 한도)
@@ -61,14 +64,14 @@ def tokens(line):
     return [p.strip() for p in parts if p.strip() != ""]
 
 
-def find_header(lines, must):
-    """# 로 시작하는 줄 중 must(대문자 이름들) 중 하나를 칸으로 가진 마지막 줄"""
+def find_header(lines, must, also):
+    """# 로 시작하는 줄 중 must(지점 칸 이름) 하나와 also(값 칸 이름) 하나를 모두 칸으로 가진 마지막 줄 — 칸 설명 줄(「# CH_LOW : …」)은 빼진다"""
     best = None
     for ln in lines:
         if not ln.lstrip().startswith("#"):
             continue
         t = [x.upper() for x in tokens(ln)]
-        if any(m in t for m in must):
+        if any(m in t for m in must) and any(a in t for a in also):
             best = t
     return best
 
@@ -97,40 +100,20 @@ def pick(head, names):
     return None
 
 
-def parse_stations(text):
-    """지점정보 → {지점번호: (위도, 경도)}"""
-    lines = text.splitlines()
-    head = find_header(lines, ["STN_ID", "STN"])
-    if not head:
-        raise RuntimeError("지점정보 칸 이름 줄 없음")
-    i_stn = pick(head, ["STN_ID", "STN"])
-    i_lat = pick(head, ["LAT", "LAT_DEG"])
-    i_lon = pick(head, ["LON", "LON_DEG"])
-    if None in (i_stn, i_lat, i_lon):
-        raise RuntimeError(f"지점정보 칸 이름 다름 {head[:12]}")
-    out = {}
-    for r in data_rows(lines):
-        if len(r) <= max(i_stn, i_lat, i_lon):
-            continue
-        lat, lon = num(r[i_lat]), num(r[i_lon])
-        if lat is None or lon is None or not (30 < lat < 45 and 120 < lon < 135):
-            continue
-        out[r[i_stn]] = (lat, lon)
-    if not out:
-        raise RuntimeError("지점정보 줄 없음")
-    return out
-
-
-def parse_cloud(text, stations):
+def parse_cloud(text):
     """운고 운량 → (칸 이름, 관측소마다 가장 최근 한 줄)"""
     lines = text.splitlines()
-    head = find_header(lines, ["CH_LOW", "CA_TOT", "STN"])
+    head = find_header(lines, ["STN", "STN_ID"], ["CH_LOW", "CA_TOT", "LAT"])
     if not head:
         raise RuntimeError("운고 운량 칸 이름 줄 없음")
     i_stn = pick(head, ["STN", "STN_ID"])
     i_tm = pick(head, ["TM", "YYMMDDHHMI", "TIME"])
     i_ch = pick(head, ["CH_LOW", "CH_MIN", "CH1"])
     i_ca = pick(head, ["CA_TOT", "CA"])
+    i_mid = pick(head, ["CH_MID"])
+    i_top = pick(head, ["CH_TOP"])
+    i_lat = pick(head, ["LAT"])
+    i_lon = pick(head, ["LON"])
     if i_stn is None:
         raise RuntimeError(f"운고 운량 지점 칸 없음 {head[:12]}")
     latest = {}
@@ -148,10 +131,10 @@ def parse_cloud(text, stations):
         ca = good(num(r[i_ca])) if i_ca is not None else None
         if (i_ch is not None or i_ca is not None) and ch is None and ca is None:
             continue   # 운고 장비가 없거나 결측인 곳은 뺀다
-        ll = stations.get(stn)
         out.append({
-            "stn": stn, "lat": ll[0] if ll else None, "lon": ll[1] if ll else None, "tm": tm,
-            "ch_low": ch, "ca_tot": ca,
+            "stn": stn, "lat": num(r[i_lat]) if i_lat is not None else None, "lon": num(r[i_lon]) if i_lon is not None else None, "tm": tm,
+            "ch_low": ch, "ch_mid": good(num(r[i_mid])) if i_mid is not None else None,
+            "ch_top": good(num(r[i_top])) if i_top is not None else None, "ca_tot": ca,
             "v": {h: (x if h in KEEP_TEXT or num(x) is None else num(x)) for h, x in zip(head, r)},
         })
     return head, out
@@ -173,20 +156,13 @@ def window(now_kst):
     return t1.strftime("%Y%m%d%H%M"), t2.strftime("%Y%m%d%H%M")
 
 
-def build(cloud_text, stn_text, t1, t2, key=""):
-    result = {"format": FORMAT, "source": "기상청 AWS 운고 운량(1분) · AWS 지점정보",
+def build(cloud_text, t1, t2, key=""):
+    result = {"format": FORMAT, "source": "기상청 AWS 운고 운량(1분)", "noCloudM": NO_CLOUD_M, "caUnit": "okta(0~8)",
               "made_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
               "tm1": t1, "tm2": t2, "status": "ok", "errors": [], "columns": [], "stations": []}
-    stations = {}
-    if stn_text is not None:
-        try:
-            stations = parse_stations(stn_text)
-            result["stationCount"] = len(stations)
-        except RuntimeError as e:
-            result["errors"].append(f"지점정보: {e}")
     if cloud_text is not None:
         try:
-            head, rows = parse_cloud(cloud_text, stations)
+            head, rows = parse_cloud(cloud_text)
             result["columns"] = head
             result["stations"] = rows
         except RuntimeError as e:
@@ -210,14 +186,13 @@ def main():
     outdir = "out"
     if "--from-file" in args:
         i = args.index("--from-file")
-        cpath, spath = args[i + 1], args[i + 2]
-        del args[i:i + 3]
+        cpath = args[i + 1]
+        del args[i:i + 2]
         if args:
             outdir = args[0]
         ct = open(cpath, encoding="utf-8").read()
-        st = open(spath, encoding="utf-8").read()
-        res = build(ct, st, "", "")
-        write(outdir, res, [sample("운고 운량", ct, ""), sample("지점정보", st, "")])
+        res = build(ct, "", "")
+        write(outdir, res, [sample("운고 운량", ct, "")])
         print(json.dumps({k: res[k] for k in ("status", "errors", "columns")}, ensure_ascii=False), len(res["stations"]), "지점")
         return 0 if res["status"] != "failed" else 1
     if args:
@@ -228,18 +203,13 @@ def main():
         return 2
     now = dt.datetime.now(KST)
     t1, t2 = window(now)
-    samples, ct, st = [], None, None
-    try:
-        st = fetch(STN_API.format(t=t2, k="{k}"), key)
-        samples.append(sample("지점정보", st, key))
-    except RuntimeError as e:
-        samples.append(f"==== 지점정보 받기 실패: {e} ====\n")
+    samples, ct = [], None
     try:
         ct = fetch(CLOUD_API.format(t1=t1, t2=t2, k="{k}"), key)
         samples.append(sample("운고 운량", ct, key))
     except RuntimeError as e:
         samples.append(f"==== 운고 운량 받기 실패: {e} ====\n")
-    res = build(ct, st, t1, t2, key)
+    res = build(ct, t1, t2, key)
     if ct is None:
         res["errors"].append("운고 운량: 받기 실패")
         res["status"] = "failed"
